@@ -1,0 +1,469 @@
+package main
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+)
+
+const (
+	maxTextChars = 500
+	maxPacketLen = 2048
+)
+
+// Message is the JSON payload carried inside each UDP datagram.
+type Message struct {
+	Type  string `json:"type"`
+	ID    string `json:"id"`
+	From  string `json:"from"`
+	Text  string `json:"text,omitempty"`
+	Nonce string `json:"nonce,omitempty"`
+	Data  string `json:"data,omitempty"`
+}
+
+// RemotePeer stores an online peer's unique ID, unicast address, and last heartbeat time.
+type RemotePeer struct {
+	ID       string
+	Addr     *net.UDPAddr
+	LastSeen time.Time
+}
+
+// Peer runs the P2P UDP LAN chat for one user.
+type Peer struct {
+	name      string
+	id        string
+	key       []byte
+	bcastAddr *net.UDPAddr
+	bcastConn *net.UDPConn
+	peerConn  *net.UDPConn
+
+	out   io.Writer
+	outMu sync.Mutex
+
+	logFile *os.File
+	logMu   sync.Mutex
+
+	mu     sync.Mutex
+	peers  map[string]*RemotePeer
+	joined bool
+	taken  bool
+
+	joinWait          time.Duration
+	heartbeatInterval time.Duration
+	peerTimeout       time.Duration
+	tickInterval      time.Duration
+
+	done      chan struct{}
+	closeOnce sync.Once
+	wg        sync.WaitGroup
+}
+
+// NewPeer opens both UDP sockets and the datagram log file for one peer.
+func NewPeer(name string, port int, passphrase string, bcastIP net.IP, logPath string) (*Peer, error) {
+	if name == "" || strings.HasPrefix(name, "/") || strings.ContainsAny(name, " \t\r\n") {
+		return nil, errors.New("invalid name (must be non-empty, no spaces, not start with '/')")
+	}
+	if port < 1 || port > 65535 {
+		return nil, errors.New("invalid port (must be 1..65535)")
+	}
+	if passphrase == "" {
+		return nil, errors.New("passphrase must not be empty")
+	}
+	if bcastIP == nil {
+		bcastIP = net.IPv4bcast
+	}
+
+	bcastConn, err := openBroadcastSocket(port)
+	if err != nil {
+		return nil, err
+	}
+	peerConn, err := openPeerSocket()
+	if err != nil {
+		_ = bcastConn.Close()
+		return nil, err
+	}
+
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		_ = bcastConn.Close()
+		_ = peerConn.Close()
+		return nil, err
+	}
+
+	rawID := make([]byte, 4)
+	_, _ = rand.Read(rawID)
+
+	return &Peer{
+		name:              name,
+		id:                hex.EncodeToString(rawID),
+		key:               deriveKey(passphrase),
+		bcastAddr:         &net.UDPAddr{IP: bcastIP, Port: port},
+		bcastConn:         bcastConn,
+		peerConn:          peerConn,
+		out:               os.Stdout,
+		logFile:           logFile,
+		peers:             make(map[string]*RemotePeer),
+		joinWait:          300 * time.Millisecond,
+		heartbeatInterval: 5 * time.Second,
+		peerTimeout:       15 * time.Second,
+		tickInterval:      1 * time.Second,
+		done:              make(chan struct{}),
+	}, nil
+}
+
+// Start begins listening, checks name uniqueness with "join", and starts the heartbeat loop.
+func (p *Peer) Start() error {
+	p.wg.Add(2)
+	go p.listenLoop(p.bcastConn)
+	go p.listenLoop(p.peerConn)
+
+	if err := p.sendJSON(Message{Type: "join", ID: p.id, From: p.name}, p.bcastAddr); err != nil {
+		p.Close()
+		return err
+	}
+
+	time.Sleep(p.joinWait)
+
+	p.mu.Lock()
+	if p.taken {
+		p.mu.Unlock()
+		p.Close()
+		return fmt.Errorf("name %q is already in use", p.name)
+	}
+	p.joined = true
+	p.mu.Unlock()
+
+	_ = p.sendJSON(Message{Type: "alive", ID: p.id, From: p.name}, p.bcastAddr)
+
+	p.wg.Add(1)
+	go p.heartbeatLoop()
+	return nil
+}
+
+// SendGeneral broadcasts a general-channel message (1..500 chars) in one datagram.
+func (p *Peer) SendGeneral(text string) error {
+	n := utf8.RuneCountInString(text)
+	if n == 0 || n > maxTextChars {
+		return fmt.Errorf("message must be 1..%d characters (got %d)", maxTextChars, n)
+	}
+	if err := p.sendJSON(Message{Type: "general", ID: p.id, From: p.name, Text: text}, p.bcastAddr); err != nil {
+		return err
+	}
+	p.printLine(fmt.Sprintf("[general] %s: %s", p.name, text))
+	return nil
+}
+
+// SendPrivate encrypts and unicasts a private message directly to one online peer.
+func (p *Peer) SendPrivate(to, text string) error {
+	if to == p.name {
+		return errors.New("cannot send private message to yourself")
+	}
+	n := utf8.RuneCountInString(text)
+	if n == 0 || n > maxTextChars {
+		return fmt.Errorf("message must be 1..%d characters (got %d)", maxTextChars, n)
+	}
+
+	p.mu.Lock()
+	peer, ok := p.peers[to]
+	var targetAddr *net.UDPAddr
+	if ok {
+		targetAddr = peer.Addr
+	}
+	p.mu.Unlock()
+
+	if !ok {
+		return fmt.Errorf("user %q is not online", to)
+	}
+
+	nonce, data, err := encryptMsg(p.key, text)
+	if err != nil {
+		return err
+	}
+	if err := p.sendJSON(Message{Type: "private", ID: p.id, From: p.name, Nonce: nonce, Data: data}, targetAddr); err != nil {
+		return err
+	}
+	p.printLine(fmt.Sprintf("[private -> %s] %s: %s", to, p.name, text))
+	return nil
+}
+
+// PrintUsers prints all currently online remote peers and their UDP endpoints.
+func (p *Peer) PrintUsers() {
+	p.mu.Lock()
+	names := make([]string, 0, len(p.peers))
+	addrs := make(map[string]string, len(p.peers))
+	for name, info := range p.peers {
+		names = append(names, name)
+		addrs[name] = info.Addr.String()
+	}
+	p.mu.Unlock()
+
+	sort.Strings(names)
+	if len(names) == 0 {
+		p.printLine("* No other users online.")
+		return
+	}
+	p.printLine(fmt.Sprintf("* Online users (%d):", len(names)))
+	for _, name := range names {
+		p.printLine(fmt.Sprintf("  - %s (%s)", name, addrs[name]))
+	}
+}
+
+// Quit announces "leave" to everybody and closes the peer.
+func (p *Peer) Quit() {
+	p.mu.Lock()
+	wasJoined := p.joined
+	p.mu.Unlock()
+
+	if wasJoined {
+		_ = p.sendJSON(Message{Type: "leave", ID: p.id, From: p.name}, p.bcastAddr)
+	}
+	p.Close()
+}
+
+// Close shuts down sockets, background goroutines, and the log file without sending "leave".
+func (p *Peer) Close() {
+	p.closeOnce.Do(func() {
+		close(p.done)
+		_ = p.bcastConn.Close()
+		_ = p.peerConn.Close()
+		p.wg.Wait()
+
+		p.logMu.Lock()
+		_ = p.logFile.Close()
+		p.logFile = nil
+		p.logMu.Unlock()
+	})
+}
+
+func (p *Peer) sendJSON(msg Message, dst *net.UDPAddr) error {
+	raw, err := json.Marshal(msg)
+	if err != nil {
+		return err
+	}
+	if _, err := p.peerConn.WriteToUDP(raw, dst); err != nil {
+		return err
+	}
+	p.writeLog("SEND", dst, msg.Type, len(raw))
+	return nil
+}
+
+func (p *Peer) listenLoop(conn *net.UDPConn) {
+	defer p.wg.Done()
+	buf := make([]byte, 4096)
+	for {
+		n, src, err := conn.ReadFromUDP(buf)
+		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			select {
+			case <-p.done:
+				return
+			default:
+				continue
+			}
+		}
+		p.handlePacket(buf[:n], src)
+	}
+}
+
+func (p *Peer) handlePacket(raw []byte, src *net.UDPAddr) {
+	if len(raw) == 0 || len(raw) > maxPacketLen {
+		p.writeLog("DROP", src, "bad_size", len(raw))
+		return
+	}
+
+	var msg Message
+	if err := json.Unmarshal(raw, &msg); err != nil {
+		p.writeLog("DROP", src, "bad_json", len(raw))
+		return
+	}
+	if msg.ID == "" || msg.From == "" || strings.HasPrefix(msg.From, "/") || strings.ContainsAny(msg.From, " \t\r\n") {
+		p.writeLog("DROP", src, "bad_header", len(raw))
+		return
+	}
+
+	switch msg.Type {
+	case "general":
+		n := utf8.RuneCountInString(msg.Text)
+		if !utf8.ValidString(msg.Text) || n == 0 || n > maxTextChars {
+			p.writeLog("DROP", src, "bad_length", len(raw))
+			return
+		}
+		p.writeLog("RECV", src, "general", len(raw))
+		if msg.ID == p.id {
+			return // ignore our own broadcast coming back
+		}
+		p.printLine(fmt.Sprintf("[general] %s: %s", msg.From, msg.Text))
+
+	case "private":
+		plain, err := decryptMsg(p.key, msg.Nonce, msg.Data)
+		if err != nil {
+			p.writeLog("DROP", src, "decrypt_failed", len(raw))
+			return
+		}
+		n := utf8.RuneCountInString(plain)
+		if !utf8.ValidString(plain) || n == 0 || n > maxTextChars {
+			p.writeLog("DROP", src, "bad_length", len(raw))
+			return
+		}
+		p.writeLog("RECV", src, "private", len(raw))
+		if msg.ID == p.id {
+			return
+		}
+		p.printLine(fmt.Sprintf("[private] %s: %s", msg.From, plain))
+
+	case "join":
+		p.writeLog("RECV", src, "join", len(raw))
+		if msg.ID == p.id {
+			return
+		}
+
+		p.mu.Lock()
+		if msg.From == p.name {
+			if p.joined || p.id < msg.ID {
+				p.mu.Unlock()
+				_ = p.sendJSON(Message{Type: "taken", ID: p.id, From: p.name}, src)
+				return
+			}
+			p.taken = true
+			p.mu.Unlock()
+			return
+		}
+
+		joinedNow := false
+		if existing, ok := p.peers[msg.From]; !ok {
+			p.peers[msg.From] = &RemotePeer{ID: msg.ID, Addr: src, LastSeen: time.Now()}
+			joinedNow = true
+		} else if existing.ID == msg.ID {
+			existing.Addr = src
+			existing.LastSeen = time.Now()
+		}
+		replyHere := p.joined
+		p.mu.Unlock()
+
+		if joinedNow {
+			p.printLine(fmt.Sprintf("* %s joined the chat", msg.From))
+		}
+		if replyHere {
+			_ = p.sendJSON(Message{Type: "here", ID: p.id, From: p.name}, src)
+		}
+
+	case "taken":
+		p.writeLog("RECV", src, "taken", len(raw))
+		p.mu.Lock()
+		if !p.joined && msg.From == p.name {
+			p.taken = true
+		}
+		p.mu.Unlock()
+
+	case "here", "alive":
+		p.writeLog("RECV", src, msg.Type, len(raw))
+		if msg.ID == p.id {
+			return
+		}
+
+		p.mu.Lock()
+		if msg.From == p.name {
+			if !p.joined {
+				p.taken = true
+			}
+			p.mu.Unlock()
+			return
+		}
+		joinedNow := false
+		if existing, ok := p.peers[msg.From]; !ok {
+			p.peers[msg.From] = &RemotePeer{ID: msg.ID, Addr: src, LastSeen: time.Now()}
+			joinedNow = true
+		} else if existing.ID == msg.ID {
+			existing.Addr = src
+			existing.LastSeen = time.Now()
+		}
+		p.mu.Unlock()
+
+		if joinedNow {
+			p.printLine(fmt.Sprintf("* %s joined the chat", msg.From))
+		}
+
+	case "leave":
+		p.writeLog("RECV", src, "leave", len(raw))
+		p.mu.Lock()
+		leftNow := false
+		if existing, ok := p.peers[msg.From]; ok && existing.ID == msg.ID {
+			delete(p.peers, msg.From)
+			leftNow = true
+		}
+		p.mu.Unlock()
+
+		if leftNow {
+			p.printLine(fmt.Sprintf("* %s left the chat", msg.From))
+		}
+
+	default:
+		p.writeLog("DROP", src, "unknown_type", len(raw))
+	}
+}
+
+func (p *Peer) heartbeatLoop() {
+	defer p.wg.Done()
+	ticker := time.NewTicker(p.tickInterval)
+	defer ticker.Stop()
+
+	lastAlive := time.Now()
+	for {
+		select {
+		case <-p.done:
+			return
+		case now := <-ticker.C:
+			if now.Sub(lastAlive) >= p.heartbeatInterval {
+				lastAlive = now
+				_ = p.sendJSON(Message{Type: "alive", ID: p.id, From: p.name}, p.bcastAddr)
+			}
+
+			var expired []string
+			p.mu.Lock()
+			for name, info := range p.peers {
+				if now.Sub(info.LastSeen) > p.peerTimeout {
+					delete(p.peers, name)
+					expired = append(expired, name)
+				}
+			}
+			p.mu.Unlock()
+
+			sort.Strings(expired)
+			for _, name := range expired {
+				p.printLine(fmt.Sprintf("* %s left the chat", name))
+			}
+		}
+	}
+}
+
+func (p *Peer) printLine(line string) {
+	p.outMu.Lock()
+	defer p.outMu.Unlock()
+	fmt.Fprintln(p.out, line)
+}
+
+func (p *Peer) writeLog(action string, addr *net.UDPAddr, kind string, size int) {
+	p.logMu.Lock()
+	defer p.logMu.Unlock()
+	if p.logFile == nil {
+		return
+	}
+	ep := "unknown"
+	if addr != nil {
+		ep = addr.String()
+	}
+	fmt.Fprintf(p.logFile, "%s | %s | %s | %s | %dB\n",
+		time.Now().Format("2006-01-02 15:04:05.000"), action, ep, kind, size)
+}

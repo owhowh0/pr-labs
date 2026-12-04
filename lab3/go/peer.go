@@ -18,7 +18,7 @@ import (
 
 const (
 	maxTextChars = 500
-	maxPacketLen = 2048
+	maxPacketLen = 4096
 )
 
 // Message is the JSON payload carried inside each UDP datagram.
@@ -26,6 +26,7 @@ type Message struct {
 	Type  string `json:"type"`
 	ID    string `json:"id"`
 	From  string `json:"from"`
+	To    string `json:"to,omitempty"`
 	Text  string `json:"text,omitempty"`
 	Nonce string `json:"nonce,omitempty"`
 	Data  string `json:"data,omitempty"`
@@ -68,6 +69,51 @@ type Peer struct {
 	wg        sync.WaitGroup
 }
 
+// defaultBroadcastIP finds the subnet broadcast IP of the first active non-virtual IPv4 LAN interface
+// (e.g. 192.168.43.255 on a phone hotspot), falling back to 255.255.255.255.
+func defaultBroadcastIP() net.IP {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return net.IPv4bcast
+	}
+	virtualPrefixes := []string{"docker", "br-", "veth", "virbr", "tun", "tap"}
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 || iface.Flags&net.FlagBroadcast == 0 {
+			continue
+		}
+		skip := false
+		for _, prefix := range virtualPrefixes {
+			if strings.HasPrefix(iface.Name, prefix) {
+				skip = true
+				break
+			}
+		}
+		if skip {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, addr := range addrs {
+			ipNet, ok := addr.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			ip4 := ipNet.IP.To4()
+			if ip4 == nil || len(ipNet.Mask) != 4 {
+				continue
+			}
+			brd := make(net.IP, 4)
+			for i := 0; i < 4; i++ {
+				brd[i] = ip4[i] | ^ipNet.Mask[i]
+			}
+			return brd
+		}
+	}
+	return net.IPv4bcast
+}
+
 // NewPeer opens both UDP sockets and the datagram log file for one peer.
 func NewPeer(name string, port int, passphrase string, bcastIP net.IP, logPath string) (*Peer, error) {
 	if name == "" || strings.HasPrefix(name, "/") || strings.ContainsAny(name, " \t\r\n") {
@@ -80,7 +126,7 @@ func NewPeer(name string, port int, passphrase string, bcastIP net.IP, logPath s
 		return nil, errors.New("passphrase must not be empty")
 	}
 	if bcastIP == nil {
-		bcastIP = net.IPv4bcast
+		bcastIP = defaultBroadcastIP()
 	}
 
 	bcastConn, err := openBroadcastSocket(port)
@@ -124,8 +170,8 @@ func NewPeer(name string, port int, passphrase string, bcastIP net.IP, logPath s
 // Start begins listening, checks name uniqueness with "join", and starts the heartbeat loop.
 func (p *Peer) Start() error {
 	p.wg.Add(2)
-	go p.listenLoop(p.bcastConn)
-	go p.listenLoop(p.peerConn)
+	go p.listenLoop(p.bcastConn, true)
+	go p.listenLoop(p.peerConn, false)
 
 	if err := p.sendJSON(Message{Type: "join", ID: p.id, From: p.name}, p.bcastAddr); err != nil {
 		p.Close()
@@ -189,7 +235,7 @@ func (p *Peer) SendPrivate(to, text string) error {
 	if err != nil {
 		return err
 	}
-	if err := p.sendJSON(Message{Type: "private", ID: p.id, From: p.name, Nonce: nonce, Data: data}, targetAddr); err != nil {
+	if err := p.sendJSON(Message{Type: "private", ID: p.id, From: p.name, To: to, Nonce: nonce, Data: data}, targetAddr); err != nil {
 		return err
 	}
 	p.printLine(fmt.Sprintf("[private -> %s] %s: %s", to, p.name, text))
@@ -257,9 +303,10 @@ func (p *Peer) sendJSON(msg Message, dst *net.UDPAddr) error {
 	return nil
 }
 
-func (p *Peer) listenLoop(conn *net.UDPConn) {
+func (p *Peer) listenLoop(conn *net.UDPConn, isBcast bool) {
 	defer p.wg.Done()
-	buf := make([]byte, 4096)
+	// 65535-byte buffer captures full oversized datagrams so logs report exact byte size.
+	buf := make([]byte, 65535)
 	for {
 		n, src, err := conn.ReadFromUDP(buf)
 		if err != nil {
@@ -273,11 +320,11 @@ func (p *Peer) listenLoop(conn *net.UDPConn) {
 				continue
 			}
 		}
-		p.handlePacket(buf[:n], src)
+		p.handlePacket(buf[:n], src, isBcast)
 	}
 }
 
-func (p *Peer) handlePacket(raw []byte, src *net.UDPAddr) {
+func (p *Peer) handlePacket(raw []byte, src *net.UDPAddr, isBcast bool) {
 	if len(raw) == 0 || len(raw) > maxPacketLen {
 		p.writeLog("DROP", src, "bad_size", len(raw))
 		return
@@ -291,6 +338,28 @@ func (p *Peer) handlePacket(raw []byte, src *net.UDPAddr) {
 	if msg.ID == "" || msg.From == "" || strings.HasPrefix(msg.From, "/") || strings.ContainsAny(msg.From, " \t\r\n") {
 		p.writeLog("DROP", src, "bad_header", len(raw))
 		return
+	}
+
+	if isBcast {
+		switch msg.Type {
+		case "join", "alive", "leave", "general":
+		case "here", "taken", "private":
+			p.writeLog("DROP", src, "wrong_socket", len(raw))
+			return
+		default:
+			p.writeLog("DROP", src, "unknown_type", len(raw))
+			return
+		}
+	} else {
+		switch msg.Type {
+		case "here", "taken", "private":
+		case "join", "alive", "leave", "general":
+			p.writeLog("DROP", src, "wrong_socket", len(raw))
+			return
+		default:
+			p.writeLog("DROP", src, "unknown_type", len(raw))
+			return
+		}
 	}
 
 	switch msg.Type {
@@ -307,6 +376,10 @@ func (p *Peer) handlePacket(raw []byte, src *net.UDPAddr) {
 		p.printLine(fmt.Sprintf("[general] %s: %s", msg.From, msg.Text))
 
 	case "private":
+		if msg.To != "" && msg.To != p.name {
+			p.writeLog("DROP", src, "wrong_recipient", len(raw))
+			return
+		}
 		plain, err := decryptMsg(p.key, msg.Nonce, msg.Data)
 		if err != nil {
 			p.writeLog("DROP", src, "decrypt_failed", len(raw))
@@ -344,10 +417,13 @@ func (p *Peer) handlePacket(raw []byte, src *net.UDPAddr) {
 		joinedNow := false
 		if existing, ok := p.peers[msg.From]; !ok {
 			p.peers[msg.From] = &RemotePeer{ID: msg.ID, Addr: src, LastSeen: time.Now()}
-			joinedNow = true
+			joinedNow = p.joined
 		} else if existing.ID == msg.ID {
 			existing.Addr = src
 			existing.LastSeen = time.Now()
+		} else {
+			p.mu.Unlock()
+			return
 		}
 		replyHere := p.joined
 		p.mu.Unlock()
@@ -367,8 +443,29 @@ func (p *Peer) handlePacket(raw []byte, src *net.UDPAddr) {
 		}
 		p.mu.Unlock()
 
-	case "here", "alive":
-		p.writeLog("RECV", src, msg.Type, len(raw))
+	case "here":
+		p.writeLog("RECV", src, "here", len(raw))
+		if msg.ID == p.id {
+			return
+		}
+		p.mu.Lock()
+		if msg.From == p.name {
+			if !p.joined {
+				p.taken = true
+			}
+			p.mu.Unlock()
+			return
+		}
+		if existing, ok := p.peers[msg.From]; !ok {
+			p.peers[msg.From] = &RemotePeer{ID: msg.ID, Addr: src, LastSeen: time.Now()}
+		} else if existing.ID == msg.ID {
+			existing.Addr = src
+			existing.LastSeen = time.Now()
+		}
+		p.mu.Unlock()
+
+	case "alive":
+		p.writeLog("RECV", src, "alive", len(raw))
 		if msg.ID == p.id {
 			return
 		}
@@ -384,7 +481,7 @@ func (p *Peer) handlePacket(raw []byte, src *net.UDPAddr) {
 		joinedNow := false
 		if existing, ok := p.peers[msg.From]; !ok {
 			p.peers[msg.From] = &RemotePeer{ID: msg.ID, Addr: src, LastSeen: time.Now()}
-			joinedNow = true
+			joinedNow = p.joined
 		} else if existing.ID == msg.ID {
 			existing.Addr = src
 			existing.LastSeen = time.Now()
@@ -408,9 +505,6 @@ func (p *Peer) handlePacket(raw []byte, src *net.UDPAddr) {
 		if leftNow {
 			p.printLine(fmt.Sprintf("* %s left the chat", msg.From))
 		}
-
-	default:
-		p.writeLog("DROP", src, "unknown_type", len(raw))
 	}
 }
 

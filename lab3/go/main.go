@@ -23,7 +23,7 @@ func main() {
 	}
 	passphrase := os.Args[3]
 
-	bcastIP := net.IPv4bcast
+	bcastIP := defaultBroadcastIP()
 	if len(os.Args) == 5 {
 		bcastIP = net.ParseIP(os.Args[4]).To4()
 		if bcastIP == nil {
@@ -44,8 +44,8 @@ func main() {
 		os.Exit(1)
 	}
 
-	fmt.Printf("* Joined as %s on port %d (unicast %s, log: %s)\n",
-		name, port, peer.peerConn.LocalAddr().String(), logPath)
+	fmt.Printf("* Joined as %s on port %d (broadcast %s, unicast %s, log: %s)\n",
+		name, port, bcastIP.String(), peer.peerConn.LocalAddr().String(), logPath)
 
 	scanner := bufio.NewScanner(os.Stdin)
 	scanner.Buffer(make([]byte, 4096), 64*1024)

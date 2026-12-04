@@ -1,0 +1,442 @@
+\documentclass{labreport}
+
+\setlength{\headheight}{28pt}
+\addtolength{\topmargin}{-13pt}
+
+% UTF-8 support for Romanian diacritics in code listings
+\lstset{
+  literate={ă}{{\v{a}}}1
+           {â}{{\^{a}}}1
+           {î}{{\^{i}}}1
+           {ș}{{\c{s}}}1
+           {ț}{{\c{t}}}1
+           {Ă}{{\v{A}}}1
+           {Â}{{\^{A}}}1
+           {Î}{{\^{I}}}1
+           {Ș}{{\c{S}}}1
+           {Ț}{{\c{T}}}1
+}
+
+% Go language definition for listings
+\lstdefinelanguage{Golang}{
+  morekeywords=[1]{
+    package,import,func,return,type,struct,var,const,interface,
+    if,else,switch,case,default,for,range,break,continue,go,select,defer,chan
+  },
+  morekeywords=[2]{
+    string,int,int64,bool,byte,error,map,make,len,cap,append,delete,close,nil
+  },
+  sensitive=true,
+  morecomment=[l]{//},
+  morecomment=[s]{/*}{*/},
+  morestring=[b]",
+  morestring=[b]`
+}
+
+\lstdefinestyle{golang}{
+  language=Golang,
+  basicstyle=\ttfamily\small,
+  keywordstyle=[1]\color{blue}\bfseries,
+  keywordstyle=[2]\color{teal}\bfseries,
+  commentstyle=\color{gray}\itshape,
+  stringstyle=\color{red!70!black},
+  showstringspaces=false,
+  breaklines=true,
+  frame=single,
+  numbers=left,
+  numberstyle=\tiny\color{gray},
+  backgroundcolor=\color{gray!10}
+}
+
+\lstdefinestyle{csharp}{
+  language=[Sharp]C,
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{blue}\bfseries,
+  commentstyle=\color{gray}\itshape,
+  stringstyle=\color{red!70!black},
+  showstringspaces=false,
+  breaklines=true,
+  frame=single,
+  numbers=left,
+  numberstyle=\tiny\color{gray},
+  backgroundcolor=\color{gray!10}
+}
+
+\begin{document}
+
+% ---------------------------------------------------------
+% 1. TITLE PAGE
+% ---------------------------------------------------------
+\labtitle{3}{Laboratory Work 3: A Local Network Chat}{Poiata Calin\\Covali Ilie}{gr. FAF-243}{asist. univ. Cristofor Fistic}
+
+\tableofcontents
+\newpage
+
+% ---------------------------------------------------------
+% 2. OBJECTIVE AND ARCHITECTURAL REQUIREMENTS
+% ---------------------------------------------------------
+\section{Objective and Architectural Requirements}
+
+\subsection{Laboratory Objective}
+The objective of this laboratory work is to design and implement a serverless peer-to-peer (P2P) local network chat using raw IPv4 UDP sockets directly. Every running instance acts identically as both sender and receiver without any central coordinator. General-channel messages reach all peers on the network via a single UDP broadcast datagram, peer discovery operates in a decentralized manner under one second, and private messages are unicast directly to the recipient's unique endpoint using passphrase-derived authenticated encryption.
+
+Key architectural requirements include:
+\begin{enumerate}
+    \item \textbf{Direct UDP Socket API Usage:} Utilizing low-level UDP socket primitives directly (\texttt{net.ListenConfig} + \texttt{*net.UDPConn} in Go; \texttt{System.Net.Sockets.Socket} with \texttt{SocketType.Dgram} in C\#) with explicit \texttt{setsockopt} configuration (\texttt{SO\_REUSEADDR}, \texttt{SO\_REUSEPORT}, \texttt{SO\_BROADCAST}). High-level wrappers such as \texttt{UdpClient}, RPC, or messaging frameworks are strictly prohibited.
+    \item \textbf{Single-Datagram General Broadcast:} Transmitting each general message as one UDP broadcast datagram while allowing multiple peers on the same computer to share the chat port and display their own broadcast exactly once.
+    \item \textbf{Serverless Discovery and Liveness:} Detecting online peers within one second via \texttt{join}/\texttt{here} exchanges, enforcing unique usernames, maintaining liveness with 5-second \texttt{alive} heartbeats, and removing silent peers after 15 seconds or immediately on \texttt{/quit}.
+    \item \textbf{Isolated Unicast Private Messaging:} Routing \texttt{/msg <name> <text>} datagrams strictly to the target peer's unique unicast endpoint so no other peer---even on the same machine---receives them.
+    \item \textbf{Passphrase-Derived Authenticated Encryption:} Deriving a 256-bit symmetric key via \texttt{PBKDF2-HMAC-SHA256} and encrypting private messages with \texttt{AES-256-GCM} using a fresh random 12-byte nonce per message.
+    \item \textbf{Heterogeneous Multi-Language Bonus (Section 8):} Implementing Client 1 in \textbf{Go} (Member 1) and Client 2 in \textbf{C\# (.NET 10)} (Member 2), interoperating over a shared JSON wire protocol and validated by an automated cross-language test suite.
+\end{enumerate}
+
+\subsection{Hardware and Execution Environment}
+The dual-client system and cross-language test suite were developed and verified on Arch Linux. Environment parameters are summarized in Table~\ref{tab:hardware}.
+
+\begin{table}[H]
+\centering
+\caption{System and Runtime Environment}
+\label{tab:hardware}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{ll}
+\toprule
+\textbf{Parameter} & \textbf{Specification} \\
+\midrule
+CPU Architecture & x86\_64 (AMD Ryzen 7 4700U, 8 Logical Cores) \\
+RAM & 16 GB DDR4 \\
+Operating System & Arch Linux (Linux Kernel, \texttt{ufw} firewall active on \texttt{wlan0}) \\
+Client 1 (Go) & Go 1.27 (\texttt{net.ListenConfig}, \texttt{*net.UDPConn}, \texttt{crypto/pbkdf2}, \texttt{crypto/cipher}) \\
+Client 2 (C\#) & .NET 10.0 (\texttt{SocketType.Dgram}, \texttt{Thread}, \texttt{Rfc2898DeriveBytes.Pbkdf2}, \texttt{AesGcm}) \\
+Network Transport & Raw IPv4 UDP Sockets (Broadcast + Ephemeral Unicast) \\
+Wire Format & UTF-8 JSON Datagrams (Max 500 text chars, Max 4,096 bytes) \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\subsection{Workload Breakdown and Role Distribution}
+The project was divided evenly between both team members as shown in Table~\ref{tab:distribution}.
+
+\begin{table}[H]
+\centering
+\caption{Team Responsibility and Task Matrix}
+\label{tab:distribution}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lll}
+\toprule
+\textbf{Component} & \textbf{Member 1 (Go)} & \textbf{Member 2 (C\# .NET 10)} \\
+\midrule
+Primary Artifacts & \texttt{go/}, \texttt{protocol.md} & \texttt{csharp/}, \texttt{tests/}, \texttt{report/} \\
+Core Architecture & \texttt{*net.UDPConn} dual sockets, goroutines & Raw \texttt{SocketType.Dgram}, threads, \texttt{lock} \\
+Tasks Covered & Full Peer Tasks 1, 2, 3, 4 + \texttt{-race} tests & Full Peer Tasks 1, 2, 3, 4 + Interop Suite \\
+Key Challenge & \texttt{SO\_REUSEPORT} options, mutex shutdown & \texttt{SetRawSocketOption} \texttt{SO\_REUSEPORT}, strict UTF-8 \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\newpage
+
+% ---------------------------------------------------------
+% 3. WIRE PROTOCOL AND TWO-SOCKET TOPOLOGY
+% ---------------------------------------------------------
+\section{Wire Protocol and Two-Socket Topology}
+
+\subsection{Two-Socket Architecture}
+Every running peer opens two independent IPv4 UDP sockets (\texttt{AF\_INET}, \texttt{SOCK\_DGRAM}):
+\begin{enumerate}
+    \item \textbf{Broadcast Listener Socket (\texttt{bcastConn} / \texttt{\_bcastSock}):} Bound to \texttt{0.0.0.0:<port>} with \texttt{SO\_REUSEADDR = 1} and \texttt{SO\_REUSEPORT = 1}. It receives all broadcast traffic (\texttt{join}, \texttt{alive}, \texttt{leave}, \texttt{general}). Because Linux clones broadcast UDP datagrams to every socket sharing the port under \texttt{SO\_REUSEPORT}, multiple peers on the same computer all receive every general message.
+    \item \textbf{Peer Unicast \& Sender Socket (\texttt{peerConn} / \texttt{\_peerSock}):} Bound to \texttt{0.0.0.0:0} (assigning a unique OS ephemeral port) with \texttt{SO\_BROADCAST = 1}. Every peer transmits \emph{all} outgoing datagrams (both broadcasts and unicasts) from this socket and receives unicast replies (\texttt{here}, \texttt{taken}, \texttt{private}) on it.
+\end{enumerate}
+
+Because every outgoing datagram originates from \texttt{peerConn} / \texttt{\_peerSock}, the source \texttt{(ip, port)} returned by \texttt{ReadFromUDP} / \texttt{ReceiveFrom} is automatically the sender's unique unicast endpoint---eliminating any need to embed local IP guesses inside JSON payloads. When no broadcast IP argument is passed on the CLI, both clients detect the active non-virtual LAN interface's directed subnet broadcast address (e.g., \texttt{192.168.43.255} on a phone hotspot without internet) and fall back to \texttt{255.255.255.255}.
+
+\begin{figure}[H]
+\centering
+\begin{verbatim}
+  Peer A (Go)                                    Peer B (C# .NET 10)
+ +--------------------------+                   +--------------------------+
+ | bcastConn: 0.0.0.0:9000  | <-- broadcast --- | _peerSock: 0.0.0.0:52104 |
+ | (REUSEADDR | REUSEPORT)  |  join/alive/gen   | (SO_BROADCAST = 1)       |
+ |                          |                   |                          |
+ | peerConn:  0.0.0.0:47408 | --- unicast ----> | _peerSock: 0.0.0.0:52104 |
+ +--------------------------+  here/taken/priv  +--------------------------+
+\end{verbatim}
+\caption{Two-Socket P2P Topology Between Go and C\# Peers}
+\label{fig:topology}
+\end{figure}
+
+\subsection{JSON Wire Grammar}
+All datagrams carry a UTF-8 JSON object with base fields \texttt{type}, \texttt{id} (8 lowercase hex characters from 4 CSPRNG bytes), and \texttt{from} (username). Table~\ref{tab:protocol} lists all seven message types.
+
+\begin{table}[H]
+\centering
+\caption{UDP JSON Wire Protocol Grammar}
+\label{tab:protocol}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{llll}
+\toprule
+\textbf{Type} & \textbf{Delivery} & \textbf{Fields} & \textbf{Purpose} \\
+\midrule
+\texttt{join} & Broadcast (\texttt{<bcast>:<port>}) & \texttt{type, id, from} & Startup discovery \& name uniqueness check \\
+\texttt{here} & Unicast (\texttt{src}) & \texttt{type, id, from} & Immediate reply to \texttt{join} ($< 1\text{s}$ discovery) \\
+\texttt{taken} & Unicast (\texttt{src}) & \texttt{type, id, from} & Rejects duplicate username on \texttt{join} \\
+\texttt{alive} & Broadcast (\texttt{<bcast>:<port>}) & \texttt{type, id, from} & Heartbeat every $5\text{s}$; expires after $15\text{s}$ \\
+\texttt{leave} & Broadcast (\texttt{<bcast>:<port>}) & \texttt{type, id, from} & Clean departure sent only on \texttt{/quit} \\
+\texttt{general} & Broadcast (\texttt{<bcast>:<port>}) & \texttt{type, id, from, text} & Unencrypted general chat ($1..500$ chars) \\
+\texttt{private} & Unicast (\texttt{peer.Addr}) & \texttt{type, id, from, to, nonce, data} & AES-256-GCM encrypted private message \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\newpage
+
+% ---------------------------------------------------------
+% 4. TASK 1: GENERAL CHANNEL AND BROADCAST MECHANICS
+% ---------------------------------------------------------
+\section{Task 1: General Channel, Broadcast Mechanics, and Logging}
+
+\subsection{Socket Creation and Port Sharing}
+In Go (\texttt{go/socket.go}), socket options are applied prior to \texttt{bind()} using \texttt{net.ListenConfig.Control} over \texttt{syscall.RawConn}. In C\# (\texttt{csharp/SocketHelper.cs}), \texttt{Socket} with \texttt{SocketType.Dgram} uses \texttt{SetSocketOption} for \texttt{ReuseAddress} and \texttt{SetRawSocketOption(1, 15, ...)} on Linux to pass \texttt{SO\_REUSEPORT} directly to the kernel without .NET PAL enum remapping.
+
+\begin{lstlisting}[style=golang, caption={Shared Broadcast Socket Setup in Go (go/socket.go)}]
+func openBroadcastSocket(port int) (*net.UDPConn, error) {
+    lc := net.ListenConfig{
+        Control: func(network, address string, c syscall.RawConn) error {
+            var optErr error
+            err := c.Control(func(fd uintptr) {
+                if err := syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 1); err != nil {
+                    optErr = err
+                    return
+                }
+                optErr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, soReusePort(), 1)
+            })
+            if err != nil { return err }
+            return optErr
+        },
+    }
+    pc, err := lc.ListenPacket(context.Background(), "udp4", fmt.Sprintf("0.0.0.0:%d", port))
+    if err != nil { return nil, err }
+    return pc.(*net.UDPConn), nil
+}
+\end{lstlisting}
+
+\begin{lstlisting}[style=csharp, caption={Shared Broadcast Socket Setup in C\# (csharp/SocketHelper.cs)}]
+public static Socket OpenBroadcastSocket(int port)
+{
+    Socket sock = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+    sock.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+    if (OperatingSystem.IsLinux())
+    {
+        sock.SetRawSocketOption(1, 15, BitConverter.GetBytes(1)); // SOL_SOCKET=1, SO_REUSEPORT=15
+    }
+    sock.Bind(new IPEndPoint(IPAddress.Any, port));
+    return sock;
+}
+\end{lstlisting}
+
+\subsection{Self-Loopback Filtering and Payload Size Limits}
+Because \texttt{bcastConn} / \texttt{\_bcastSock} receives packets sent to the subnet broadcast address, a peer's own \texttt{general} broadcast loops back to its listener. Each peer generates a random 4-byte hex instance \texttt{id} at startup. When \texttt{msg.ID == p.id}, the receiver logs the \texttt{RECV} event in its datagram log and skips console output, while \texttt{SendGeneral} prints the message once upon transmission.
+
+Message text is capped at $500$ Unicode characters and total datagram size is capped at $4{,}096$ bytes (accommodating 500 4-byte UTF-8 emojis encrypted and Base64-encoded while keeping a $65{,}535$-byte read buffer so oversized packets log their exact size). On standard Ethernet/Wi-Fi with an MTU of $1{,}500$ bytes:
+\begin{equation}
+\text{Max Unfragmented UDP Payload} = \text{MTU} - \text{IPv4 Header} - \text{UDP Header} = 1500 - 20 - 8 = 1472\text{ bytes}
+\end{equation}
+Keeping general messages under $500$ characters ensures each JSON datagram fits comfortably within one unfragmented link-layer frame. A $100{,}000$-character message exceeds the $65{,}507$-byte IPv4 UDP limit and fails immediately at \texttt{sendto} with \texttt{EMSGSIZE}.
+
+\subsection{Datagram Logging and Malformed Input Resilience}
+Both clients maintain an append-only log file (\texttt{chat\_<name>\_<port>.log}) protected by a mutex/lock, recording one line for every \texttt{SEND}, \texttt{RECV}, and \texttt{DROP} event with millisecond timestamp, remote endpoint, message kind, and byte size. Any packet that is empty, exceeds $4{,}096$ bytes, fails JSON parsing, arrives on the wrong socket channel (\texttt{wrong\_socket}), omits required headers, or has invalid text length is safely discarded and logged as \texttt{DROP}.
+
+\newpage
+
+% ---------------------------------------------------------
+% 5. TASK 2: SERVERLESS DISCOVERY AND LIVENESS
+% ---------------------------------------------------------
+\section{Task 2: Serverless Discovery, Unique Names, and Liveness}
+
+\subsection{Join Handshake and Simultaneous-Name Tie-Breaking}
+When a peer starts, it launches two concurrent listener loops (\texttt{bcast} and \texttt{peer}), broadcasts \texttt{join}, and waits $300\text{ ms}$ (\texttt{joinWait}):
+\begin{itemize}
+    \item Every already-online peer with a different username replies immediately via unicast \texttt{here} to the joiner's source endpoint, achieving full discovery well under 1 second.
+    \item If an existing peer already owns the requested username (\texttt{msg.From == p.name}), it replies with unicast \texttt{taken}; the newcomer prints an error and exits without sending \texttt{leave}.
+    \item \textbf{Simultaneous Join Race:} If two peers start with the exact same name at the same millisecond before either completes \texttt{joinWait}, both compare their random \texttt{id} strings lexicographically: the peer with the smaller \texttt{id} wins and sends \texttt{taken}, while the larger-\texttt{id} peer aborts.
+\end{itemize}
+
+\subsection{Heartbeat Maintenance and Failure Detection}
+After passing the startup check, the peer sets \texttt{joined = true}, broadcasts an initial \texttt{alive} packet, and enters \texttt{heartbeatLoop()}. Every $5$ seconds it broadcasts \texttt{alive}; every $1$ second it checks \texttt{now - info.LastSeen > 15s} to remove crashed or killed peers.
+
+\begin{lstlisting}[style=golang, caption={Periodic Heartbeat and 15-Second Timeout Cleanup (go/peer.go)}]
+func (p *Peer) heartbeatLoop() {
+    defer p.wg.Done()
+    ticker := time.NewTicker(p.tickInterval)
+    defer ticker.Stop()
+
+    lastAlive := time.Now()
+    for {
+        select {
+        case <-p.done:
+            return
+        case now := <-ticker.C:
+            if now.Sub(lastAlive) >= p.heartbeatInterval {
+                lastAlive = now
+                _ = p.sendJSON(Message{Type: "alive", ID: p.id, From: p.name}, p.bcastAddr)
+            }
+            var expired []string
+            p.mu.Lock()
+            for name, info := range p.peers {
+                if now.Sub(info.LastSeen) > p.peerTimeout {
+                    delete(p.peers, name)
+                    expired = append(expired, name)
+                }
+            }
+            p.mu.Unlock()
+            sort.Strings(expired)
+            for _, name := range expired {
+                p.printLine(fmt.Sprintf("* %s left the chat", name))
+            }
+        }
+    }
+}
+\end{lstlisting}
+
+\newpage
+
+% ---------------------------------------------------------
+% 6. TASK 3 AND TASK 4: UNICAST PRIVATE MESSAGES AND ENCRYPTION
+% ---------------------------------------------------------
+\section{Tasks 3 \& 4: Private Unicast Routing and Authenticated Encryption}
+
+\subsection{Why Private Messages Target Ephemeral Ports}
+When multiple peers run on one host sharing \texttt{0.0.0.0:<port>} with \texttt{SO\_REUSEPORT}, the Linux kernel hashes unicast packets arriving at that shared port to \emph{one} arbitrary socket among the bound processes. Therefore, private messages cannot be addressed to the shared chat port. Instead, \texttt{SendPrivate} looks up the recipient's unique ephemeral \texttt{peerConn} / \texttt{\_peerSock} endpoint (\texttt{peers[to].Addr}) and sends a single unicast datagram directly to that address. No other peer---even on the same computer---receives the packet.
+
+\subsection{Passphrase Key Derivation and AES-256-GCM}
+All peers in a private chat receive a shared human passphrase via the CLI. Each peer derives a uniform 256-bit key using \texttt{PBKDF2-HMAC-SHA256}:
+\begin{equation}
+K = \text{PBKDF2-HMAC-SHA256}(\text{passphrase},\ \texttt{"lan-chat-lab3"},\ 100{,}000,\ 32\text{ bytes})
+\end{equation}
+Running $100{,}000$ hashing iterations stretches low-entropy passphrases and raises the cost of offline brute-force attacks by five orders of magnitude.
+
+Each private message is encrypted with \texttt{AES-256-GCM} using a fresh 12-byte random nonce from the OS CSPRNG (\texttt{crypto/rand} in Go, \texttt{RandomNumberGenerator.Fill} in C\#). Reusing a \texttt{(key, nonce)} pair in GCM is catastrophic: it repeats the AES-CTR keystream ($C_1 \oplus C_2 = P_1 \oplus P_2$) and leaks the GHASH authentication key $H$, enabling tag forgery. AES-GCM appends a 128-bit authentication tag so any modification by an attacker without the passphrase fails \texttt{gcm.Open} / \texttt{AesGcm.Decrypt} and is dropped and logged as \texttt{decrypt\_failed}.
+
+\begin{lstlisting}[style=golang, caption={PBKDF2 Key Derivation and AES-256-GCM in Go (go/crypto.go)}]
+func deriveKey(passphrase string) []byte {
+    key, _ := pbkdf2.Key(sha256.New, passphrase, []byte(kdfSalt), kdfIterations, aesKeySize)
+    return key
+}
+
+func encryptMsg(key []byte, plaintext string) (string, string, error) {
+    block, err := aes.NewCipher(key)
+    if err != nil { return "", "", err }
+    gcm, err := cipher.NewGCM(block)
+    if err != nil { return "", "", err }
+    nonce := make([]byte, gcm.NonceSize())
+    if _, err := io.ReadFull(rand.Reader, nonce); err != nil { return "", "", err }
+    sealed := gcm.Seal(nil, nonce, []byte(plaintext), nil)
+    return base64.StdEncoding.EncodeToString(nonce), base64.StdEncoding.EncodeToString(sealed), nil
+}
+\end{lstlisting}
+
+\begin{lstlisting}[style=csharp, caption={Matching PBKDF2 + AES-256-GCM in C\# (csharp/Crypto.cs)}]
+public static byte[] DeriveKey(string passphrase)
+{
+    return Rfc2898DeriveBytes.Pbkdf2(
+        Encoding.UTF8.GetBytes(passphrase), Encoding.UTF8.GetBytes(KdfSalt),
+        KdfIterations, HashAlgorithmName.SHA256, AesKeySize);
+}
+
+public static (string NonceB64, string DataB64) EncryptWithNonce(byte[] key, byte[] nonce, string plaintext)
+{
+    byte[] plainBytes = Encoding.UTF8.GetBytes(plaintext);
+    byte[] cipherAndTag = new byte[plainBytes.Length + TagSize];
+    using (AesGcm aes = new AesGcm(key, TagSize))
+    {
+        aes.Encrypt(nonce, plainBytes, cipherAndTag.AsSpan(0, plainBytes.Length), cipherAndTag.AsSpan(plainBytes.Length, TagSize));
+    }
+    return (Convert.ToBase64String(nonce), Convert.ToBase64String(cipherAndTag));
+}
+\end{lstlisting}
+
+\newpage
+
+% ---------------------------------------------------------
+% 7. EMPIRICAL VERIFICATION AND CROSS-LANGUAGE TESTING
+% ---------------------------------------------------------
+\section{Empirical Verification and Cross-Language Testing}
+
+Both implementations were verified using Go's race detector (\texttt{go test -race -v ./...}) and an automated cross-language integration and fuzzing suite (\texttt{tests/run\_all.py}) spawning real Go and C\# processes over loopback broadcast \texttt{127.255.255.255}.
+
+\subsection{Cross-Language Test Scenarios}
+\begin{enumerate}
+    \item \textbf{Cryptographic Vector Parity:} Both Go and C\# derived key \texttt{f415b0e5774b79fd...} from \texttt{"secret123"} and produced identical Base64 ciphertext \texttt{FydonDPb1psClV5aqGQ1Om1TESLW+jESNQfVNYCSzA==} for plaintext \texttt{"see you at five"} under fixed nonce \texttt{AAECAwQFBgcICQoL}.
+    \item \textbf{4-Peer Mixed Mesh Discovery \& Broadcast:} Two Go peers (\texttt{Ana}, \texttt{Ion}) and two C\# peers (\texttt{Maria}, \texttt{Calin}) shared one UDP port, discovered all peers via \texttt{/users} in $< 1\text{s}$, exchanged general messages bidirectionally with single author display, and rejected cross-language duplicate joins.
+    \item \textbf{Encrypted Private Isolation:} Go $\leftrightarrow$ C\# \texttt{/msg} exchanges (including 500 4-byte Unicode emojis both ways) succeeded cleanly while bystander \texttt{Ion} logged zero private datagrams and wrong-passphrase C\# peer \texttt{Eve} logged \texttt{DROP | ... | decrypt\_failed}.
+    \item \textbf{Protocol Fuzzing (50 Hostile Packets):} Random binary bytes, truncated JSON, $10{,}000$-byte oversized buffers, $501$-char texts, broadcast \texttt{private} packets (\texttt{wrong\_socket}), and unknown message types were sent to both Go and C\# sockets. Neither crashed; both logged exact-size \texttt{DROP} entries and continued normal chat followed by immediate \texttt{/quit} detection.
+\end{enumerate}
+
+\begin{table}[H]
+\centering
+\caption{Summary of Automated Verification Results}
+\label{tab:tests}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lll}
+\toprule
+\textbf{Test Suite / Case} & \textbf{Scope} & \textbf{Outcome} \\
+\midrule
+\texttt{dotnet build} & C\# .NET 10 release \& debug build (0 warnings) & \textbf{PASS} \\
+\texttt{go vet ./...} & Static analysis on Go client & \textbf{PASS} \\
+\texttt{TestChatTasks1To4} (\texttt{-race}) & Tasks 1--4, 500 emojis, fuzz drops, 0 races & \textbf{PASS} ($2.10\text{s}$) \\
+\texttt{TestPeerTimeout} (\texttt{-race}) & Abrupt close expiration without \texttt{leave} & \textbf{PASS} ($1.10\text{s}$) \\
+\texttt{run\_all.py [1/4]} & Go + C\# PBKDF2-SHA256 + AES-GCM parity & \textbf{PASS} \\
+\texttt{run\_all.py [2/4]} & 4-peer Go + C\# discovery \& duplicate rejection & \textbf{PASS} \\
+\texttt{run\_all.py [3/4]} & Go $\leftrightarrow$ C\# 500-emoji \texttt{/msg} \& wrong-key \texttt{DROP} & \textbf{PASS} \\
+\texttt{run\_all.py [4/4]} & 50 hostile fuzz datagrams + clean C\# \texttt{/quit} & \textbf{PASS} ($7.90\text{s}$ total) \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\newpage
+
+% ---------------------------------------------------------
+% 8. CONTROL QUESTIONS
+% ---------------------------------------------------------
+\section{Control Questions}
+
+\begin{enumerate}
+    \item \textbf{Which promises of TCP does UDP not make? Which of them did your chat rebuild, and which did it do without?}\\
+    TCP guarantees connection state, reliable delivery (acknowledgments and retransmissions), in-order byte delivery, duplicate suppression, flow control, and congestion control. UDP provides none of these---it sends best-effort, connectionless datagrams that may drop, duplicate, or arrive out of order.\\
+    \textbf{Rebuilt:} Peer presence/liveness (\texttt{join}/\texttt{here}, 5s \texttt{alive} heartbeats, 15s timeout) and cryptographic integrity/authenticity on private messages (\texttt{AES-256-GCM} authentication tag).\\
+    \textbf{Omitted:} Packet acknowledgments, retransmissions, sequence ordering, and congestion control.
+
+    \item \textbf{Why is one \texttt{sendto} always one \texttt{recvfrom} with UDP, while one \texttt{send} is not one \texttt{receive} with TCP? Why did your chat need no delimiter and no length prefix?}\\
+    TCP is an unstructured byte stream: the kernel may coalesce multiple \texttt{send} calls into one segment or split one write across several reads, requiring explicit framing (such as \texttt{\textbackslash n} in Lab 2). UDP is message-oriented: each \texttt{sendto} emits one discrete datagram with an explicit 16-bit UDP length field, and \texttt{recvfrom} returns that exact single datagram's bytes. Therefore, no delimiter or length prefix is needed.
+
+    \item \textbf{How big can a UDP datagram be? Why should it stay below about 1,400 bytes on a real network?}\\
+    The theoretical maximum IPv4 UDP payload is $65{,}535 - 20\text{ (IPv4)} - 8\text{ (UDP)} = 65{,}507\text{ bytes}$. However, standard Ethernet and Wi-Fi networks have an MTU of $1{,}500\text{ bytes}$ ($1{,}472\text{ bytes}$ max UDP payload, or $\approx 1{,}400\text{ bytes}$ with tunnel/PPPoE overhead). Larger datagrams undergo IP fragmentation; because IP has no per-fragment retransmission, losing any single fragment causes the receiver to discard the entire UDP datagram.
+
+    \item \textbf{What is the difference between broadcast and multicast? Which one does your chat use for the general channel, and what would change with the other one?}\\
+    \textbf{Broadcast} (IPv4-only, e.g., \texttt{255.255.255.255} or subnet broadcast) sends packets to every host on the local subnet, requiring every NIC to interrupt its OS to check the destination port. \textbf{Multicast} (e.g., \texttt{239.x.x.x}) delivers packets only to hosts subscribed to that multicast group via IGMP and works on IPv6 as well.\\
+    Our chat uses \textbf{UDP Broadcast} (\texttt{SO\_BROADCAST}). Switching to multicast would remove \texttt{SO\_BROADCAST}, join a group address via \texttt{IP\_ADD\_MEMBERSHIP} on the broadcast socket, enable \texttt{IP\_MULTICAST\_LOOP}, and send general/discovery packets to the multicast group IP instead of broadcast.
+
+    \item \textbf{How many sockets does your chat use? To which address and port is each of them bound, and why?}\\
+    Each peer uses \textbf{two} IPv4 UDP sockets:
+    \begin{itemize}
+        \item \texttt{bcastConn} / \texttt{\_bcastSock} bound to \texttt{0.0.0.0:<chat\_port>} (with \texttt{SO\_REUSEADDR} and \texttt{SO\_REUSEPORT}) so all interfaces receive broadcasts and multiple peers on the same computer each get every general/discovery packet.
+        \item \texttt{peerConn} / \texttt{\_peerSock} bound to \texttt{0.0.0.0:0} (with \texttt{SO\_BROADCAST}) so the OS assigns a unique ephemeral port per peer for sending all packets and receiving private unicast messages without \texttt{SO\_REUSEPORT} routing collisions.
+    \end{itemize}
+
+    \item \textbf{What does the checksum in the UDP header protect against? Why is it not enough against somebody who changes your datagrams on purpose?}\\
+    The 16-bit UDP checksum detects \emph{accidental} bit corruption caused by physical link noise. Because it is computed using an unkeyed public algorithm over the packet and IP pseudo-header, an active attacker modifying a datagram can effortlessly recompute a valid checksum for the tampered payload. Only keyed cryptographic authentication (\texttt{AES-256-GCM}'s 128-bit GMAC tag) prevents undetected tampering.
+\end{enumerate}
+
+\newpage
+
+% ---------------------------------------------------------
+% 9. CONCLUSION
+% ---------------------------------------------------------
+\section{Conclusion}
+
+This laboratory work demonstrated a complete serverless peer-to-peer UDP chat across both Go and C\# (.NET 10) implementations. By combining a shared \texttt{SO\_REUSEPORT} broadcast listener with an ephemeral \texttt{SO\_BROADCAST} unicast socket, peers running on the same host and across a LAN discover one another in under one second, handle abrupt process deaths via 5-second heartbeats and 15-second timeouts, isolate private conversations to exact peer endpoints, and protect private payloads using \texttt{PBKDF2-HMAC-SHA256} and \texttt{AES-256-GCM}. All Go race-detector tests and Go--C\# cross-language integration and fuzzing checks passed cleanly.
+
+\end{document}

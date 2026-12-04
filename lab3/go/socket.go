@@ -1,14 +1,23 @@
+//go:build !windows
+
 package main
 
 import (
 	"context"
 	"fmt"
 	"net"
+	"runtime"
 	"syscall"
 )
 
-// Linux SO_REUSEPORT socket option number.
-const soReusePort = 15
+func soReusePort() int {
+	switch runtime.GOOS {
+	case "darwin", "freebsd", "netbsd", "openbsd":
+		return 0x0200
+	default:
+		return 15 // Linux SO_REUSEPORT
+	}
+}
 
 // openBroadcastSocket binds to 0.0.0.0:<port> with SO_REUSEADDR and SO_REUSEPORT
 // so multiple peers on the same computer can share the port and all receive broadcasts.
@@ -21,7 +30,7 @@ func openBroadcastSocket(port int) (*net.UDPConn, error) {
 					optErr = err
 					return
 				}
-				optErr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, soReusePort, 1)
+				optErr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, soReusePort(), 1)
 			})
 			if err != nil {
 				return err

@@ -1,2 +1,4 @@
 /go/chat
+/csharp/bin/
+/csharp/obj/
 *.log

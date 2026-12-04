@@ -133,14 +133,36 @@ func TestChatTasks1To4(t *testing.T) {
 		t.Fatal("Eve decrypted message with wrong key")
 	}
 
-	// Invalid garbage datagram is dropped without crash.
+	// 500 4-byte Unicode characters (emojis) must succeed over both general and encrypted private channels.
+	longEmoji := strings.Repeat("🔥", 500)
+	if err := ana.SendGeneral(longEmoji); err != nil {
+		t.Fatalf("SendGeneral(500 emojis): %v", err)
+	}
+	waitFor(t, time.Second, func() bool {
+		return strings.Contains(outIon.String(), "[general] Ana: "+longEmoji)
+	}, "Ion receives 500-emoji general message")
+
+	if err := ana.SendPrivate("Ion", longEmoji); err != nil {
+		t.Fatalf("SendPrivate(500 emojis): %v", err)
+	}
+	waitFor(t, time.Second, func() bool {
+		return strings.Contains(outIon.String(), "[private] Ana: "+longEmoji)
+	}, "Ion receives 500-emoji private message")
+
+	// Invalid garbage datagram, wrong-socket broadcast private, and 10000B oversized datagram are dropped with exact sizes.
 	rawSock, _ := openPeerSocket()
 	defer rawSock.Close()
 	_, _ = rawSock.WriteToUDP([]byte("not-json"), ana.peerConn.LocalAddr().(*net.UDPAddr))
+	_, _ = rawSock.WriteToUDP([]byte(`{"type":"private","id":"deadbeef","from":"Eve","to":"Ana","nonce":"AA==","data":"AA=="}`), ana.bcastAddr)
+	_, _ = rawSock.WriteToUDP(bytes.Repeat([]byte("A"), 10000), ana.peerConn.LocalAddr().(*net.UDPAddr))
 	waitFor(t, time.Second, func() bool {
 		b, _ := os.ReadFile(logAna)
-		return strings.Contains(string(b), "| DROP |") && strings.Contains(string(b), "bad_json")
-	}, "Ana drops invalid datagram")
+		s := string(b)
+		return strings.Contains(s, "| DROP |") &&
+			strings.Contains(s, "bad_json") &&
+			strings.Contains(s, "wrong_socket") &&
+			strings.Contains(s, "| bad_size | 10000B")
+	}, "Ana drops invalid/wrong-socket/oversized datagrams with exact sizes")
 
 	// /quit removes peer immediately.
 	ion.Quit()

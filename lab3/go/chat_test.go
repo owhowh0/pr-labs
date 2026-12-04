@@ -30,7 +30,7 @@ func (s *syncBuf) String() string {
 
 func freePort(t *testing.T) int {
 	t.Helper()
-	c, err := openPeerSocket()
+	c, err := openPeerSocket(0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,7 +150,7 @@ func TestChatTasks1To4(t *testing.T) {
 	}, "Ion receives 500-emoji private message")
 
 	// Invalid garbage datagram, wrong-socket broadcast private, and 10000B oversized datagram are dropped with exact sizes.
-	rawSock, _ := openPeerSocket()
+	rawSock, _ := openPeerSocket(0)
 	defer rawSock.Close()
 	_, _ = rawSock.WriteToUDP([]byte("not-json"), ana.peerConn.LocalAddr().(*net.UDPAddr))
 	_, _ = rawSock.WriteToUDP([]byte(`{"type":"private","id":"deadbeef","from":"Eve","to":"Ana","nonce":"AA==","data":"AA=="}`), ana.bcastAddr)

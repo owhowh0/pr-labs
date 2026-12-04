@@ -32,8 +32,9 @@ func openBroadcastSocket(port int) (*net.UDPConn, error) {
 	return pc.(*net.UDPConn), nil
 }
 
-// openPeerSocket binds to 0.0.0.0:0 (ephemeral port) with SO_BROADCAST enabled.
-func openPeerSocket() (*net.UDPConn, error) {
+// openPeerSocket binds to an exclusive predictable port in [basePort+1..basePort+20]
+// (falling back to 0.0.0.0:0) with SO_BROADCAST enabled.
+func openPeerSocket(basePort int) (*net.UDPConn, error) {
 	lc := net.ListenConfig{
 		Control: func(network, address string, c syscall.RawConn) error {
 			var optErr error
@@ -45,6 +46,15 @@ func openPeerSocket() (*net.UDPConn, error) {
 			}
 			return optErr
 		},
+	}
+
+	if basePort > 0 && basePort <= 65514 {
+		for p := basePort + 1; p <= basePort+20; p++ {
+			pc, err := lc.ListenPacket(context.Background(), "udp4", fmt.Sprintf("0.0.0.0:%d", p))
+			if err == nil {
+				return pc.(*net.UDPConn), nil
+			}
+		}
 	}
 
 	pc, err := lc.ListenPacket(context.Background(), "udp4", "0.0.0.0:0")

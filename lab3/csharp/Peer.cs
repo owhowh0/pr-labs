@@ -108,7 +108,7 @@ namespace LanChat
             _bcastSock = SocketHelper.OpenBroadcastSocket(port);
             try
             {
-                _peerSock = SocketHelper.OpenPeerSocket();
+                _peerSock = SocketHelper.OpenPeerSocket(port);
             }
             catch
             {

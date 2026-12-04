@@ -69,27 +69,35 @@ type Peer struct {
 	wg        sync.WaitGroup
 }
 
-// defaultBroadcastIP finds the subnet broadcast IP of the first active non-virtual IPv4 LAN interface
-// (e.g. 192.168.43.255 on a phone hotspot), falling back to 255.255.255.255.
+// defaultBroadcastIP finds the subnet broadcast IP of the active default-route LAN interface
+// (falling back to the first active non-virtual broadcast interface, then 255.255.255.255).
 func defaultBroadcastIP() net.IP {
+	var preferredIP net.IP
+	if probe, err := net.Dial("udp4", "8.8.8.8:80"); err == nil {
+		if ua, ok := probe.LocalAddr().(*net.UDPAddr); ok {
+			preferredIP = ua.IP.To4()
+		}
+		_ = probe.Close()
+	}
+
 	ifaces, err := net.Interfaces()
 	if err != nil {
 		return net.IPv4bcast
 	}
-	virtualPrefixes := []string{"docker", "br-", "veth", "virbr", "tun", "tap"}
+
+	virtualPrefixes := []string{"docker", "br-", "veth", "virbr", "tun", "tap", "tailscale", "wsl", "vbox", "vmnet"}
+	var fallback net.IP
 	for _, iface := range ifaces {
 		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 || iface.Flags&net.FlagBroadcast == 0 {
 			continue
 		}
+		lowerName := strings.ToLower(iface.Name)
 		skip := false
 		for _, prefix := range virtualPrefixes {
-			if strings.HasPrefix(iface.Name, prefix) {
+			if strings.HasPrefix(lowerName, prefix) {
 				skip = true
 				break
 			}
-		}
-		if skip {
-			continue
 		}
 		addrs, err := iface.Addrs()
 		if err != nil {
@@ -108,8 +116,16 @@ func defaultBroadcastIP() net.IP {
 			for i := 0; i < 4; i++ {
 				brd[i] = ip4[i] | ^ipNet.Mask[i]
 			}
-			return brd
+			if preferredIP != nil && ip4.Equal(preferredIP) {
+				return brd
+			}
+			if !skip && fallback == nil {
+				fallback = brd
+			}
 		}
+	}
+	if fallback != nil {
+		return fallback
 	}
 	return net.IPv4bcast
 }
@@ -133,7 +149,7 @@ func NewPeer(name string, port int, passphrase string, bcastIP net.IP, logPath s
 	if err != nil {
 		return nil, err
 	}
-	peerConn, err := openPeerSocket()
+	peerConn, err := openPeerSocket(port)
 	if err != nil {
 		_ = bcastConn.Close()
 		return nil, err

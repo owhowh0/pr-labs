@@ -12,62 +12,6 @@ import (
 // SubscriberBufferSize is the per-subscriber queue capacity before slow-client eviction.
 const SubscriberBufferSize = 256
 
-type messageQueue struct {
-	mu     sync.Mutex
-	cond   *sync.Cond
-	items  []Message
-	head   int
-	closed bool
-}
-
-func newMessageQueue() *messageQueue {
-	q := &messageQueue{}
-	q.cond = sync.NewCond(&q.mu)
-	return q
-}
-
-func (q *messageQueue) Push(msg Message) bool {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if q.closed {
-		return false
-	}
-	q.items = append(q.items, msg)
-	q.cond.Signal()
-	return true
-}
-
-func (q *messageQueue) Pop() (Message, bool) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	for q.head == len(q.items) && !q.closed {
-		q.cond.Wait()
-	}
-	if q.head == len(q.items) && q.closed {
-		return Message{}, false
-	}
-	msg := q.items[q.head]
-	q.items[q.head] = Message{}
-	q.head++
-	if q.head == len(q.items) {
-		q.items = nil
-		q.head = 0
-	} else if q.head > 64 && q.head*2 >= len(q.items) {
-		remaining := make([]Message, len(q.items)-q.head)
-		copy(remaining, q.items[q.head:])
-		q.items = remaining
-		q.head = 0
-	}
-	return msg, true
-}
-
-func (q *messageQueue) Close() {
-	q.mu.Lock()
-	q.closed = true
-	q.cond.Broadcast()
-	q.mu.Unlock()
-}
-
 // Subscriber represents an active topic stream consumer.
 type Subscriber struct {
 	topic     string
@@ -101,10 +45,11 @@ func (s *Subscriber) close() {
 type Broker struct {
 	store *Store
 	auth  *Authenticator
-	queue *messageQueue
+	queue chan Message
+	done  chan struct{}
 
 	subMu       sync.Mutex
-	subscribers map[string]map[*Subscriber]struct{}
+	subscribers map[string]map[*Subscriber]bool
 
 	logMu  sync.Mutex
 	logOut io.Writer
@@ -121,8 +66,9 @@ func NewBroker(store *Store, auth *Authenticator, logOut io.Writer) *Broker {
 	b := &Broker{
 		store:       store,
 		auth:        auth,
-		queue:       newMessageQueue(),
-		subscribers: make(map[string]map[*Subscriber]struct{}),
+		queue:       make(chan Message, 1024),
+		done:        make(chan struct{}),
+		subscribers: make(map[string]map[*Subscriber]bool),
 		logOut:      logOut,
 	}
 	b.wg.Add(1)
@@ -130,11 +76,10 @@ func NewBroker(store *Store, auth *Authenticator, logOut io.Writer) *Broker {
 	return b
 }
 
-// Close stops accepting queued messages, drains the delivery worker, and closes
-// all active subscriber streams.
+// Close stops the delivery worker and closes all active subscriber streams.
 func (b *Broker) Close() {
 	b.closeOnce.Do(func() {
-		b.queue.Close()
+		close(b.done)
 		b.wg.Wait()
 
 		b.subMu.Lock()
@@ -151,11 +96,12 @@ func (b *Broker) Close() {
 func (b *Broker) deliveryLoop() {
 	defer b.wg.Done()
 	for {
-		msg, ok := b.queue.Pop()
-		if !ok {
+		select {
+		case <-b.done:
 			return
+		case msg := <-b.queue:
+			b.deliverMessage(msg)
 		}
-		b.deliverMessage(msg)
 	}
 }
 
@@ -214,7 +160,10 @@ func (b *Broker) PublishAuthorized(entry *TokenEntry, topic, sender, body string
 	}
 
 	return b.store.Append(topic, sender, body, func(m Message) {
-		b.queue.Push(m)
+		select {
+		case b.queue <- m:
+		case <-b.done:
+		}
 	})
 }
 
@@ -240,10 +189,10 @@ func (b *Broker) Subscribe(topic, client string) (*Subscriber, error) {
 	b.subMu.Lock()
 	subs, ok := b.subscribers[topic]
 	if !ok {
-		subs = make(map[*Subscriber]struct{})
+		subs = make(map[*Subscriber]bool)
 		b.subscribers[topic] = subs
 	}
-	subs[sub] = struct{}{}
+	subs[sub] = true
 	b.subMu.Unlock()
 	return sub, nil
 }

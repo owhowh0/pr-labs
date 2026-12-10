@@ -12,7 +12,6 @@ import (
 )
 
 type topicState struct {
-	mu       sync.Mutex
 	messages []Message
 	nextID   int64
 }
@@ -20,7 +19,7 @@ type topicState struct {
 // Store persists per-topic messages to disk using atomic temp-file writes.
 type Store struct {
 	dataDir string
-	mu      sync.RWMutex
+	mu      sync.Mutex
 	topics  map[string]*topicState
 }
 
@@ -81,13 +80,17 @@ func NewStore(dataDir string) (*Store, error) {
 }
 
 // Append assigns the next sequential ID and UTC timestamp to a message,
-// persists the topic atomically to disk, and invokes onCommit while holding
-// the topic lock so delivery order matches ID order.
+// persists the topic atomically to disk, and invokes onCommit under the store
+// lock so delivery order matches ID order.
 func (s *Store) Append(topic, sender, body string, onCommit func(Message)) (Message, error) {
-	ts := s.getOrCreateTopic(topic)
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
-	ts.mu.Lock()
-	defer ts.mu.Unlock()
+	ts, ok := s.topics[topic]
+	if !ok {
+		ts = &topicState{nextID: 1}
+		s.topics[topic] = ts
+	}
 
 	msg := Message{
 		ID:     ts.nextID,
@@ -118,22 +121,15 @@ func (s *Store) Append(topic, sender, body string, onCommit func(Message)) (Mess
 
 // ListTopics returns all non-empty topics sorted alphabetically with their sizes.
 func (s *Store) ListTopics() []TopicInfo {
-	s.mu.RLock()
-	snapshot := make(map[string]*topicState, len(s.topics))
-	for name, ts := range s.topics {
-		snapshot[name] = ts
-	}
-	s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
-	result := make([]TopicInfo, 0, len(snapshot))
-	for name, ts := range snapshot {
-		ts.mu.Lock()
-		size := len(ts.messages)
-		ts.mu.Unlock()
-		if size > 0 {
+	result := make([]TopicInfo, 0, len(s.topics))
+	for name, ts := range s.topics {
+		if len(ts.messages) > 0 {
 			result = append(result, TopicInfo{
 				Topic: name,
-				Size:  size,
+				Size:  len(ts.messages),
 			})
 		}
 	}
@@ -143,24 +139,6 @@ func (s *Store) ListTopics() []TopicInfo {
 	})
 
 	return result
-}
-
-func (s *Store) getOrCreateTopic(topic string) *topicState {
-	s.mu.RLock()
-	ts, ok := s.topics[topic]
-	s.mu.RUnlock()
-	if ok {
-		return ts
-	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if ts, ok = s.topics[topic]; ok {
-		return ts
-	}
-	ts = &topicState{nextID: 1}
-	s.topics[topic] = ts
-	return ts
 }
 
 func saveTopicAtomic(dataDir, topic, finalPath string, msgs []Message) error {

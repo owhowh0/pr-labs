@@ -1,7 +1,6 @@
 package core
 
 import (
-	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -14,22 +13,18 @@ type TokenEntry struct {
 	Publisher string   `json:"publisher"`
 	Topics    []string `json:"topics"`
 
-	allowedTopics map[string]struct{}
+	allowedTopics map[string]bool
 	allowAll      bool
 }
 
 // AllowsTopic reports whether the token is permitted to publish to topic.
 func (e *TokenEntry) AllowsTopic(topic string) bool {
-	if e.allowAll {
-		return true
-	}
-	_, ok := e.allowedTopics[topic]
-	return ok
+	return e.allowAll || e.allowedTopics[topic]
 }
 
 // Authenticator validates Bearer tokens and per-topic publish permissions.
 type Authenticator struct {
-	entries []*TokenEntry
+	tokens map[string]*TokenEntry
 }
 
 // LoadAuthenticator reads and validates a JSON array of TokenEntry records.
@@ -44,7 +39,7 @@ func LoadAuthenticator(path string) (*Authenticator, error) {
 		return nil, fmt.Errorf("parse tokens file %q: %w", path, err)
 	}
 
-	seenTokens := make(map[string]struct{}, len(entries))
+	tokens := make(map[string]*TokenEntry, len(entries))
 	for i, e := range entries {
 		if e == nil {
 			return nil, fmt.Errorf("token entry %d is null", i)
@@ -57,27 +52,26 @@ func LoadAuthenticator(path string) (*Authenticator, error) {
 		if e.Publisher == "" {
 			return nil, fmt.Errorf("token entry %d has empty publisher", i)
 		}
-		if _, dup := seenTokens[e.Token]; dup {
+		if _, dup := tokens[e.Token]; dup {
 			return nil, fmt.Errorf("duplicate token at entry %d", i)
 		}
-		seenTokens[e.Token] = struct{}{}
 
-		e.allowedTopics = make(map[string]struct{}, len(e.Topics))
+		e.allowedTopics = make(map[string]bool, len(e.Topics))
 		for _, t := range e.Topics {
 			t = strings.TrimSpace(t)
 			if t == "*" {
 				e.allowAll = true
 			} else if t != "" {
-				e.allowedTopics[t] = struct{}{}
+				e.allowedTopics[t] = true
 			}
 		}
+		tokens[e.Token] = e
 	}
 
-	return &Authenticator{entries: entries}, nil
+	return &Authenticator{tokens: tokens}, nil
 }
 
-// Authenticate parses an Authorization: Bearer <token> header and validates it
-// in constant time against configured tokens.
+// Authenticate parses an Authorization: Bearer <token> header and looks up the token.
 func (a *Authenticator) Authenticate(authHeader string) (*TokenEntry, bool) {
 	parts := strings.SplitN(strings.TrimSpace(authHeader), " ", 2)
 	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
@@ -87,15 +81,6 @@ func (a *Authenticator) Authenticate(authHeader string) (*TokenEntry, bool) {
 	if token == "" {
 		return nil, false
 	}
-
-	var matched *TokenEntry
-	for _, entry := range a.entries {
-		if subtle.ConstantTimeCompare([]byte(token), []byte(entry.Token)) == 1 {
-			matched = entry
-		}
-	}
-	if matched == nil {
-		return nil, false
-	}
-	return matched, true
+	entry, ok := a.tokens[token]
+	return entry, ok
 }

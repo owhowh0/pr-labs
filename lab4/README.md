@@ -6,17 +6,14 @@ Message broker in **Go** (`go/`) split into a protocol-agnostic core (`core/`) a
 
 See [protocol.md](protocol.md) for the wire specifications.
 
-## Build All Binaries (`go/bin/`)
+## Quick Commands (`go/`)
 
 ```bash
 cd go
-go build -o bin/http-broker ./http/cmd/broker
-go build -o bin/http-publisher ./http/cmd/publisher
-go build -o bin/http-subscriber ./http/cmd/subscriber
-
-go build -o bin/grpc-broker ./grpc/cmd/broker
-go build -o bin/grpc-publisher ./grpc/cmd/publisher
-go build -o bin/grpc-subscriber ./grpc/cmd/subscriber
+make          # regenerate .pb.go + build all 6 binaries + vet + race tests
+make proto    # or: go generate ./...
+make build    # build all 6 binaries in bin/
+make test     # go vet ./... && go test -race ./...
 ```
 
 ## Part 1: Run HTTP Broker, Publisher, Subscriber

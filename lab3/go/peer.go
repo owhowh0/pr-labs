@@ -225,6 +225,22 @@ func (p *Peer) SendGeneral(text string) error {
 	return nil
 }
 
+
+
+
+func (p *Peer) SendSelf(text string) error {
+	var targetAddr *net.UDPAddr
+	targetAddr = p.peerConn.LocalAddr().(*net.UDPAddr)
+
+	if err := p.sendJSON(Message{Type: "self", ID: p.id, From: p.name, Text: text}, targetAddr); err != nil {
+		return err
+	}
+	p.printLine(fmt.Sprintf("[self] %s: %s", p.name, text))
+	return nil
+
+}
+
+
 // SendPrivate encrypts and unicasts a private message directly to one online peer.
 func (p *Peer) SendPrivate(to, text string) error {
 	if to == p.name {

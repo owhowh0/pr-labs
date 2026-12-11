@@ -9,14 +9,8 @@
 
 ```bash
 cd lab4/go
-go vet ./...
-go test -race -v ./...
-
-go build -o bin/http-broker ./http/cmd/broker
-go build -o bin/http-publisher ./http/cmd/publisher
-go build -o bin/http-subscriber ./http/cmd/subscriber
-
-go build -o bin/grpc-broker ./grpc/cmd/broker
-go build -o bin/grpc-publisher ./grpc/cmd/publisher
-go build -o bin/grpc-subscriber ./grpc/cmd/subscriber
+make          # proto + build + test
+make proto    # or: go generate ./...
+make build    # build all 6 binaries in bin/
+make test     # go vet ./... && go test -race ./...
 ```

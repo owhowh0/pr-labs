@@ -59,6 +59,15 @@ func main() {
 
 		if strings.HasPrefix(trimmed, "/") {
 			switch {
+			case trimmed == "/self" || strings.HasPrefix(trimmed, "/self "):
+				text := strings.TrimSpace(strings.TrimPrefix(trimmed, "/self"))
+				if text == "" {
+					fmt.Println("* Usage: /self <text>")
+					continue
+				}
+				if err := peer.SendSelf(text); err != nil {
+					fmt.Printf("* Error: %v\n", err)
+				}	
 			case trimmed == "/quit":
 				peer.Quit()
 				return
